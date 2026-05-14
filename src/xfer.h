@@ -11,6 +11,14 @@ static char     _xCharName[24] = "";
 static bool     _xActive = false;
 static uint32_t _xTotal = 0, _xTotalWritten = 0;
 
+static bool _xPathSafe(const char* p) {
+  if (!p || !*p) return false;
+  if (p[0] == '/') return false;
+  if (strstr(p, "..")) return false;
+  if (strchr(p, '\\')) return false;
+  return true;
+}
+
 // Ack goes to both streams — we don't track which one delivered the command,
 // and writes to a clientless SerialBT just drop. The bridge listens on
 // whichever port it opened.
@@ -191,7 +199,7 @@ inline bool xferCommand(JsonDocument& doc) {
     const char* path = doc["path"];
     _xExpected = doc["size"] | 0;
     _xWritten = 0;
-    if (!path) { _xAck("file", false); return true; }
+    if (!path || !_xPathSafe(path)) { _xAck("file", false); return true; }
     char full[80]; snprintf(full, sizeof(full), "/characters/%s/%s", _xCharName, path);
     _xFile = LittleFS.open(full, "w");
     _xAck("file", (bool)_xFile);

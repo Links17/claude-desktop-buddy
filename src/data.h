@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <time.h>
 #include "ble_bridge.h"
 #include "xfer.h"
 

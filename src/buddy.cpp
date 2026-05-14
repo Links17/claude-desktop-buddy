@@ -9,8 +9,18 @@ extern TFT_eSprite spr;
 enum { B_SLEEP, B_IDLE, B_BUSY, B_ATTENTION, B_CELEBRATE, B_DIZZY, B_HEART };
 
 // ──────────────── shared geometry ────────────────
+#if defined(WT_WIO_TERMINAL)
+const int BUDDY_X_CENTER = 160;
+const int BUDDY_CANVAS_W = 320;
+#else
+#if defined(WT_WIO_TERMINAL)
+const int BUDDY_X_CENTER = 160;
+const int BUDDY_CANVAS_W = 320;
+#else
 const int BUDDY_X_CENTER = 67;
 const int BUDDY_CANVAS_W = 135;
+#endif
+#endif
 const int BUDDY_Y_BASE   = 30;
 const int BUDDY_Y_OVERLAY = 6;
 const int BUDDY_CHAR_W   = 6;

@@ -4,6 +4,7 @@
 #include "ble_bridge.h"
 #include "data.h"
 #include "buddy.h"
+#include "hal/hal.h"
 
 TFT_eSprite spr = TFT_eSprite(&M5.Lcd);
 
@@ -20,14 +21,25 @@ static void startBt() {
 
 #include "character.h"
 #include "stats.h"
+// Display canvas size per board. Wio Terminal uses 320x240 in landscape.
+#if defined(WT_WIO_TERMINAL)
+const int W = 320, H = 240;
+#else
 const int W = 135, H = 240;
+#endif
 const int CX = W / 2;
 const int CY_BASE = 120;
+#if defined(WT_WIO_TERMINAL)
+const int LED_PIN = LED_BUILTIN;
+#else
 const int LED_PIN = 10;          // red LED, active-low
+#endif
 
 // Colors used across multiple UI surfaces
 const uint16_t HOT   = 0xFA20;   // red-orange: warnings, impatience, deny
 const uint16_t PANEL = 0x2104;   // overlay panel background
+const uint16_t GREEN = 0x07E0;
+const uint16_t RED   = 0xF800;
 
 enum PersonaState { P_SLEEP, P_IDLE, P_BUSY, P_ATTENTION, P_CELEBRATE, P_DIZZY, P_HEART };
 const char* stateNames[] = { "sleep", "idle", "busy", "attention", "celebrate", "dizzy", "heart" };
@@ -473,7 +485,12 @@ static void drawClock() {
       characterRenderTo(&M5.Lcd, 57, 45);
     }
   }
+#if defined(WT_WIO_TERMINAL)
+  // Wio Terminal's "default" landscape is rotation 3, not 0.
+  M5.Lcd.setRotation(3);
+#else
   M5.Lcd.setRotation(0);
+#endif
 }
 
 PersonaState derive(const TamaState& s) {
@@ -936,13 +953,22 @@ void drawHUD() {
 }
 
 void setup() {
+  hal::init();
   M5.begin();
+#if defined(WT_WIO_TERMINAL)
+  M5.Lcd.setRotation(3);
+#else
   M5.Lcd.setRotation(0);
+#endif
   M5.Imu.Init();
   M5.Beep.begin();
   startBt();
   pinMode(LED_PIN, OUTPUT);
+#if defined(WT_WIO_TERMINAL)
+  digitalWrite(LED_PIN, LOW);   // off
+#else
   digitalWrite(LED_PIN, HIGH);   // off
+#endif
   applyBrightness();
   lastInteractMs = millis();
   statsLoad();
@@ -986,6 +1012,7 @@ void setup() {
 }
 
 void loop() {
+  hal::tick();
   M5.update();
   M5.Beep.update();
   t++;
@@ -1003,9 +1030,17 @@ void loop() {
 
   // LED: pulse on attention, otherwise off
   if (activeState == P_ATTENTION && settings().led) {
+#if defined(WT_WIO_TERMINAL)
+    digitalWrite(LED_PIN, (now / 400) % 2 ? HIGH : LOW);
+#else
     digitalWrite(LED_PIN, (now / 400) % 2 ? LOW : HIGH);
+#endif
   } else {
+#if defined(WT_WIO_TERMINAL)
+    digitalWrite(LED_PIN, LOW);
+#else
     digitalWrite(LED_PIN, HIGH);
+#endif
   }
 
   // shake → dizzy + force scenario advance

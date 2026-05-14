@@ -1,4 +1,240 @@
 #include "ble_bridge.h"
+#if defined(WT_WIO_TERMINAL)
+#include <Arduino.h>
+#include <string.h>
+#include "seeed_rpcUnified.h"
+#include "rtl_ble/ble_unified.h"
+
+static const size_t RX_CAP = 2048;
+static uint8_t  rxBuf[RX_CAP];
+static volatile size_t rxHead = 0;
+static volatile size_t rxTail = 0;
+static volatile bool connected = false;
+static volatile bool secure = false;
+static volatile uint32_t passkey = 0;
+static volatile uint16_t mtu = 23;
+static uint8_t g_connId = 0xFF;
+static uint8_t g_appId = 0;
+static uint8_t g_serviceHandle = 0;
+static uint16_t g_txCharHandle = 0;
+static uint16_t g_rxCharHandle = 0;
+static uint16_t g_cccdHandle = 0;
+static bool g_notifyEnabled = false;
+
+static void rxPush(const uint8_t* p, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    size_t next = (rxHead + 1) % RX_CAP;
+    if (next == rxTail) return;
+    rxBuf[rxHead] = p[i];
+    rxHead = next;
+  }
+}
+
+static uint8_t toNibble(char c) {
+  if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+  if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (uint8_t)(c - 'A' + 10);
+  return 0;
+}
+
+static void uuidToBytes(const char* uuidStr, uint8_t out[16]) {
+  uint8_t tmp[32];
+  uint8_t n = 0;
+  for (const char* p = uuidStr; *p && n < 32; p++) {
+    if (*p == '-') continue;
+    tmp[n++] = toNibble(*p);
+  }
+  for (uint8_t i = 0; i < 16; i++) out[i] = (uint8_t)((tmp[i * 2] << 4) | tmp[i * 2 + 1]);
+}
+
+static void setAdvData(const char* name) {
+  uint8_t nus[16];
+  uuidToBytes("6e400001-b5a3-f393-e0a9-e50e24dcca9e", nus);
+
+  uint8_t adv[31];
+  uint8_t i = 0;
+  adv[i++] = 0x02;
+  adv[i++] = GAP_ADTYPE_FLAGS;
+  adv[i++] = GAP_ADTYPE_FLAGS_GENERAL | GAP_ADTYPE_FLAGS_BREDR_NOT_SUPPORTED;
+  adv[i++] = 17;
+  adv[i++] = GAP_ADTYPE_128BIT_COMPLETE;
+  memcpy(&adv[i], nus, 16);
+  i += 16;
+  le_adv_set_param(GAP_PARAM_ADV_DATA, i, adv);
+
+  uint8_t scan[31];
+  i = 0;
+  size_t nameLen = strlen(name);
+  if (nameLen > 28) nameLen = 28;
+  scan[i++] = (uint8_t)(nameLen + 1);
+  scan[i++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
+  memcpy(&scan[i], name, nameLen);
+  i += nameLen;
+  le_adv_set_param(GAP_PARAM_SCAN_RSP_DATA, i, scan);
+}
+
+static void handleGapMsg(T_IO_MSG* p_gap_msg) {
+  T_LE_GAP_MSG gap_msg;
+  memcpy(&gap_msg, &p_gap_msg->u.param, sizeof(p_gap_msg->u.param));
+  switch (p_gap_msg->subtype) {
+    case GAP_MSG_LE_CONN_STATE_CHANGE: {
+      uint8_t conn_id = gap_msg.msg_data.gap_conn_state_change.conn_id;
+      T_GAP_CONN_STATE st = (T_GAP_CONN_STATE)gap_msg.msg_data.gap_conn_state_change.new_state;
+      if (st == GAP_CONN_STATE_CONNECTED) {
+        connected = true;
+        g_connId = conn_id;
+      } else if (st == GAP_CONN_STATE_DISCONNECTED) {
+        connected = false;
+        secure = false;
+        passkey = 0;
+        g_connId = 0xFF;
+        g_notifyEnabled = false;
+        mtu = 23;
+        le_adv_start();
+      }
+      break;
+    }
+    case GAP_MSG_LE_AUTHEN_STATE_CHANGE: {
+      uint16_t cause = gap_msg.msg_data.gap_authen_state.status;
+      secure = (cause == GAP_SUCCESS);
+      passkey = 0;
+      break;
+    }
+    case GAP_MSG_LE_BOND_PASSKEY_DISPLAY:
+    case GAP_MSG_LE_BOND_USER_CONFIRMATION: {
+      uint8_t conn_id = gap_msg.msg_data.gap_bond_user_conf.conn_id;
+      uint32_t display_value = 0;
+      le_bond_get_display_key(conn_id, &display_value);
+      passkey = display_value;
+      le_bond_user_confirm(conn_id, GAP_CFM_CAUSE_ACCEPT);
+      break;
+    }
+    case GAP_MSG_LE_BOND_PASSKEY_INPUT: {
+      uint8_t conn_id = gap_msg.msg_data.gap_bond_passkey_display.conn_id;
+      uint32_t display_value = 0;
+      le_bond_get_display_key(conn_id, &display_value);
+      passkey = display_value;
+      le_bond_passkey_display_confirm(conn_id, GAP_CFM_CAUSE_ACCEPT);
+      break;
+    }
+    case GAP_MSG_LE_BOND_JUST_WORK: {
+      uint8_t conn_id = gap_msg.msg_data.gap_bond_just_work_conf.conn_id;
+      le_bond_just_work_confirm(conn_id, GAP_CFM_CAUSE_ACCEPT);
+      break;
+    }
+    case GAP_MSG_LE_CONN_MTU_INFO: {
+      mtu = gap_msg.msg_data.gap_conn_mtu_info.mtu_size;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+static T_APP_RESULT serverCallback(T_SERVER_ID service_id, void* p_para) {
+  (void)service_id;
+  ble_service_cb_data_t* cb = (ble_service_cb_data_t*)p_para;
+  if (!cb) return APP_RESULT_SUCCESS;
+  switch (cb->event) {
+    case SERVICE_CALLBACK_TYPE_INDIFICATION_NOTIFICATION:
+      if (cb->attrib_handle == g_cccdHandle) {
+        g_notifyEnabled = (cb->cb_data_context.cccd_update_data.cccbits & GATT_CLIENT_CHAR_CONFIG_NOTIFY) != 0;
+      }
+      break;
+    case SERVICE_CALLBACK_TYPE_WRITE_CHAR_VALUE:
+      if (cb->attrib_handle == g_rxCharHandle) {
+        uint16_t n = cb->cb_data_context.write_data.length;
+        uint8_t* p = cb->cb_data_context.write_data.p_value;
+        if (p && n > 0) rxPush(p, n);
+      }
+      break;
+    default:
+      break;
+  }
+  return APP_RESULT_SUCCESS;
+}
+
+void bleInit(const char* deviceName) {
+  connected = false;
+  secure = false;
+  passkey = 0;
+  g_connId = 0xFF;
+  g_notifyEnabled = false;
+
+  ble_init();
+  ble_server_init(BLE_SERVER_MAX_APPS);
+  le_register_msg_handler(handleGapMsg);
+  le_register_gatts_cb(serverCallback);
+
+  setAdvData(deviceName);
+
+  ble_service_t svc = {};
+  svc.uuid_length = UUID_128BIT_SIZE;
+  uuidToBytes("6e400001-b5a3-f393-e0a9-e50e24dcca9e", svc.uuid);
+  svc.is_primary = true;
+  g_appId = ble_create_service(svc);
+
+  ble_char_t tx = {};
+  tx.uuid_length = UUID_128BIT_SIZE;
+  uuidToBytes("6e400003-b5a3-f393-e0a9-e50e24dcca9e", tx.uuid);
+  tx.properties = GATT_CHAR_PROP_NOTIFY;
+  tx.permissions = GATT_PERM_READ;
+  g_txCharHandle = ble_create_char(g_appId, tx);
+
+  uint16_t cccdDefault = 0x0000;
+  ble_desc_t cccd = {};
+  cccd.flags = ATTRIB_FLAG_CCCD_APPL;
+  cccd.uuid_length = UUID_16BIT_SIZE;
+  uint16_t cccdUuid = 0x2902;
+  memcpy(cccd.uuid, &cccdUuid, 2);
+  cccd.p_value = (uint8_t*)&cccdDefault;
+  cccd.vlaue_length = 2;
+  cccd.permissions = GATT_PERM_READ | GATT_PERM_WRITE;
+  g_cccdHandle = ble_create_desc(g_appId, g_txCharHandle, cccd);
+
+  ble_char_t rx = {};
+  rx.uuid_length = UUID_128BIT_SIZE;
+  uuidToBytes("6e400002-b5a3-f393-e0a9-e50e24dcca9e", rx.uuid);
+  rx.properties = GATT_CHAR_PROP_WRITE | GATT_CHAR_PROP_WRITE_NO_RSP;
+  rx.permissions = GATT_PERM_WRITE;
+  g_rxCharHandle = ble_create_char(g_appId, rx);
+
+  g_serviceHandle = ble_service_start(g_appId);
+  ble_start();
+  le_adv_start();
+}
+
+bool bleConnected() { return connected; }
+bool bleSecure() { return secure; }
+uint32_t blePasskey() { return passkey; }
+void bleClearBonds() { le_bond_clear_all_keys(); }
+
+size_t bleAvailable() {
+  return (rxHead + RX_CAP - rxTail) % RX_CAP;
+}
+
+int bleRead() {
+  if (rxHead == rxTail) return -1;
+  int b = rxBuf[rxTail];
+  rxTail = (rxTail + 1) % RX_CAP;
+  return b;
+}
+
+size_t bleWrite(const uint8_t* data, size_t len) {
+  if (!data || len == 0 || !connected || !g_notifyEnabled) return 0;
+  size_t chunk = mtu > 3 ? mtu - 3 : 20;
+  if (chunk > 180) chunk = 180;
+  size_t sent = 0;
+  while (sent < len) {
+    uint16_t n = (uint16_t)((len - sent) > chunk ? chunk : (len - sent));
+    server_send_data(g_connId, g_serviceHandle, g_txCharHandle, (uint8_t*)(data + sent), n, GATT_PDU_TYPE_ANY);
+    sent += n;
+    delay(2);
+  }
+  return sent;
+}
+
+#else
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -178,3 +414,4 @@ size_t bleWrite(const uint8_t* data, size_t len) {
   }
   return sent;
 }
+#endif
